@@ -542,6 +542,11 @@ constexpr std::pair<std::string_view, const char*> key_names[]{
     {"slash", "/"}, {"backslash", "\\"}};
 
 }  // namespace
+ImFont* BoldFont() {
+    LoadFonts();
+    return bold_font;
+}
+
 std::string CapText(std::string_view token) {
     for (const auto& [name, text] : key_names)
         if (name == token) return text;
@@ -607,10 +612,10 @@ constexpr Phrase phrases[]{
 #include "patches/deadnation_translations.inc"
 };
 int language;  // the game's, in its own order; past the last one: English
-const char* Tr(std::string_view english) {
+const char* Tr(std::string_view english, int lang = language) {
     const auto it = std::ranges::find(phrases, english, &Phrase::english);
     if (it == std::end(phrases)) return english.data();
-    return language < int(std::size(it->text)) && it->text[language] ? it->text[language] : it->english.data();
+    return unsigned(lang) < std::size(it->text) && it->text[lang] ? it->text[lang] : it->english.data();
 }
 std::string Numbered(std::string_view english, int number) {
     std::string text = Tr(english);
@@ -1344,4 +1349,5 @@ void TrophyList::Draw() {
 
 void Open(int player, int game_language) { screen.Open(player, game_language); }
 void OpenTrophies(int game_language) { trophy_list.Open(game_language); }
+const char* TrophyUnlockedLabel(int game_language) { return Tr("TROPHY UNLOCKED", game_language); }
 } // namespace Fastnation::DeadNationControlsUi

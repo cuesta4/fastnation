@@ -197,14 +197,19 @@ ProgressUpdate UpdateProgress(u64 earned = 0) { // progress_mutex held by the ca
 }
 
 void ShowToasts(u64 bits) {
+    if (!bits) return;
+    const int language = Fastnation::DeadNationTextLanguage();
+    const auto show = [language](int id) {
+        Fastnation::TrophyToast::Show(std::string(Name(id, language)), DecodeIcon(id), language);
+    };
     for (int id = 0; id < Count && bits; ++id) {
         const u64 bit = u64{1} << id;
         if (id != PlatinumId && (bits & bit)) {
-            Fastnation::TrophyToast::Show(std::string(Name(id, Fastnation::DeadNationTextLanguage())), DecodeIcon(id));
+            show(id);
             bits &= ~bit;
         }
     }
-    if (bits & kPlatinum) Fastnation::TrophyToast::Show(std::string(Name(PlatinumId, Fastnation::DeadNationTextLanguage())), DecodeIcon(PlatinumId));
+    if (bits & kPlatinum) show(PlatinumId);
 }
 
 void RetryProgress(std::stop_token stop) {

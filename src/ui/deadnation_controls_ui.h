@@ -4,7 +4,11 @@
 #include <string>
 #include <string_view>
 
+struct ImFont;
+
 namespace Fastnation::DeadNationControlsUi {
+ImFont* BoldFont();
+const char* TrophyUnlockedLabel(int game_language);
 // Opens the controller screen of a player (0 or 1) over the game (any thread). The pad and the keyboard are its own until
 // it is closed.
 void Open(int player, int language);  // the game's language, in its own order
