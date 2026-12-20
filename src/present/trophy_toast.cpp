@@ -7,18 +7,28 @@
 #include <cmath>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <utility>
 #include "debug/debug.h"
 #include "present/presenter.h"
 #include "ui/deadnation_controls_ui.h"
 #include "ui/fastnation_ui_theme.h"
 #include "ui/imgui_layer.h"
+#include "ui/imgui_texture.h"
+#include "ui/trophies.h"
 
 namespace Fastnation::TrophyToast {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr float kFadeIn = 0.30f, kHold = 3.0f, kFadeOut = 0.45f;
 constexpr float kDuration = kFadeIn + kHold + kFadeOut;
+
+float Scale(ImVec2 size) {
+    return std::min({size.x / 424.0f, size.y / 240.0f,
+        std::max(0.65f, std::min(size.x / 1920.0f, size.y / 1080.0f))});
+}
+
+int IconPixels(float scale) { return int(std::round(51 * scale)); }
 
 struct Trophy {
     std::string name;
@@ -29,8 +39,7 @@ struct Trophy {
 void DrawToast(const Trophy& trophy, float alpha) {
     using UI::Fade;
     const ImVec2 size = ImGui::GetIO().DisplaySize;
-    const float scale = std::min({size.x / 424.0f, size.y / 240.0f,
-        std::max(0.65f, std::min(size.x / 1920.0f, size.y / 1080.0f))});
+    const float scale = Scale(size);
     if (scale <= 0.0f || alpha <= 0.0f) return;
 
     auto* list = ImGui::GetForegroundDrawList();
@@ -56,9 +65,9 @@ void DrawToast(const Trophy& trophy, float alpha) {
     const float center_y = (lo.y + hi.y) * .5f;
     const ImU32 white = Fade(IM_COL32_WHITE, alpha);
     if (trophy.icon && image.im_id.GetTexID() != ImTextureID_Invalid) {
-        const float fit = box / float(std::max(image.width, image.height));
-        const ImVec2 extent{fit * image.width, fit * image.height};
-        const ImVec2 start = ImVec2{lo.x + pad + box * .5f, center_y} - extent * .5f;
+        const float fit = IconPixels(scale) / float(std::max(image.width, image.height));
+        const ImVec2 extent{std::round(fit * image.width), std::round(fit * image.height)};
+        const ImVec2 start = ImFloor(ImVec2{lo.x + pad + box * .5f, center_y} - extent * .5f + ImVec2{.5f});
         list->AddImage(image.im_id, start, start + extent, {}, {1, 1}, white);
     }
 
@@ -110,8 +119,13 @@ private:
 Layer layer;
 } // namespace
 
-void Show(std::string name, ImGui::RefCountedTexture icon, int language) {
-    layer.Enqueue({std::move(name), std::move(icon), DeadNationControlsUi::TrophyUnlockedLabel(language)});
+void Show(int id, int language) {
+    const auto [width, height] = Presenter::WindowSize();
+    // Prefilter once on the trophy worker. Bilinear sampling alone skips texels at this reduction.
+    const int pixels = IconPixels(Scale({float(width), float(height)}));
+    const auto name = id < 0 ? std::string_view{} : Trophies::Name(id, language);
+    auto icon = id < 0 ? ImGui::RefCountedTexture{} : Trophies::DecodeIcon(id, pixels);
+    layer.Enqueue({std::string(name), std::move(icon), DeadNationControlsUi::TrophyUnlockedLabel(language)});
 }
 } // namespace Fastnation::TrophyToast
 

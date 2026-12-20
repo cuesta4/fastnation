@@ -72,7 +72,7 @@ static std::vector<u8> ReadIcon(int id) {
 
 Grade GradeOf(int id) { return catalog[id].grade; }
 
-ImGui::RefCountedTexture DecodeIcon(int id) {
-    return ImGui::RefCountedTexture::DecodePngTexture(ReadIcon(id));
+ImGui::RefCountedTexture DecodeIcon(int id, int max_side) {
+    return ImGui::RefCountedTexture::DecodePngTexture(ReadIcon(id), max_side);
 }
 }
