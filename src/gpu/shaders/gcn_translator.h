@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// GCN (PS4, Sea Islands) program -> GLSL for Vulkan (plan 3.1). Registers are variables; EXEC and VCC are 64-bit
+// subgroup ballots, uniform like on the hardware; branches run as a pc loop; the fetch shader is inlined. Memory reads
+// follow the guest address (buffer device address), except scalar loads at fixed offsets from a known place, whose
+// dwords the CPU copies into the draw table (`Const`); images and samplers go through the slot specs: slot k of the draw
+// table holds the bindless index of the descriptor found at `Slot::path`.
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+#include "shaderc/shaderc.h"
+#include "debug/debug.h"
+#include "gpu/piece_hash.h"
+
+namespace Gcn {
+enum class Stage : std::uint8_t { Vertex, Pixel, Compute };
+// Exploded vertices: a position in front of the camera more than this many half-screens off its centre (|x| or |y| > k * w, w > 0;
+// default 8, FASTNATION_BOOM_CLIP 1 to 255), or with a NaN or Inf component, marks the vertex; it is part of the program key.
+inline std::uint32_t BoomClip() {
+    static const std::uint32_t k = [] { const char* v = Fastnation::DebugOption("FASTNATION_BOOM_CLIP"); return v ? std::uint32_t(std::clamp(std::strtoul(v, nullptr, 10), 1ul, 255ul)) : 8u; }();
+    return k;
+}
+// Exploded velocity (and any other interpolant): a param export with a NaN or Inf component, or |component| above this (default 512,
+// FASTNATION_BOOM_PARAM 1 to 8191), marks the vertex like a position does; the velocity pass encodes 0.5 * velocity + 0.5 in a param.
+inline std::uint32_t BoomParamLimit() {
+    static const std::uint32_t k = [] { const char* v = Fastnation::DebugOption("FASTNATION_BOOM_PARAM"); return v ? std::uint32_t(std::clamp(std::strtoul(v, nullptr, 10), 1ul, 8191ul)) : 512u; }();
+    return k;
+}
+// Dead Nation 1.03 deferred lighting and wet surface reflections.
+inline std::uint64_t WetSurfaceCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xf72e6ad8985fd8afull : 0x420125b85bb31ca5ull; }
+// Dead Nation 1.03 screen-space reflections.
+inline std::uint64_t ReflectionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xf98919a8645a49d7ull : 0x4f13cef07927477bull; }
+// Dead Nation 1.03 ambient occlusion, before the two depth-aware filter passes.
+inline std::uint64_t SsaoCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1cd122b08996e85full : 0x807764ab5e771433ull; }
+// That filter: a 13-tap gaussian along one axis, drawn once per axis.
+inline std::uint64_t SsaoBlurCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xa6801890235b7423ull : 0xdbbb932eef41ab5full; }
+inline constexpr std::uint32_t kSsaoBlurOffset = 20;  // draw table dword of its first tap's uv offset (x, then y)
+// Dead Nation 1.03 skinned G-buffer motion vectors (13-bit object_motion sentinels, distinct from the rigid objects' value 1).
+inline constexpr std::uint16_t kDeadNationMotionVs = 0x1FFFu;
+inline constexpr std::uint16_t kDeadNationMotionPs = 0x1FFEu;
+// motionblur.fx technique 7: this program consumes the game's clamped, encoded velocity.
+inline std::uint64_t MotionBlurCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x7110443d8f45cc4dull : 0xb452868e19ed3cceull; }
+inline std::uint64_t MotionVectorResolveCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbbdcabca8b72215full : 0xa372e8396eff9499ull; }
+// WBCascade.fx DropShadow: projects a contact shadow into DynamicShadow0 alpha.
+inline std::uint64_t DropShadowCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x0d99a7d8cc6dd445ull : 0x38b432351961b28dull; }
+// Embedded compute program where NVIDIA 610.88 fails to legalize G_UMULO (#131).
+inline std::uint64_t SplitMulHiCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1e8cfa1c6154c69full : 0xa3f5f229ca4e470full; }
+// R_FX depth-fog composite: decodes the scene (WhiteBuffer, sampler FORCE_UNNORMALIZED) and fogs it by depth (normalized
+// sampler), both at its one interpolant.
+inline std::uint64_t FogCompositeCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xad42431c3ee677e5ull : 0xbf5405573f1a0f3dull; }
+// R_FX particle shaders: early discard, explicit Lod 0 on 1-mip targets, and redundant sRGB/WQM elimination.
+inline std::uint64_t ParticleDistortionCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbc027c52a0f99b41ull : 0xcfb699171cbda853ull; }
+inline std::uint64_t ParticleSoft1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x2be83e9b3760e0d3ull : 0x27a0de0a3f150121ull; }
+inline std::uint64_t ParticleDiffuse1CodeHash() { return Gpu::PieceHash::UsesAes() ? 0x1aa9f792f32d6f3full : 0xf71539b44336e0c4ull; }
+// R_FX particleMotionBlur, plain and alpha-clipped: velocity maps re-encoded linear -> sRGB right after the sample.
+inline std::uint64_t ParticleMotionBlurCodeHash() { return Gpu::PieceHash::UsesAes() ? 0xbb48043be97c2147ull : 0xd8437f6998410e26ull; }
+inline std::uint64_t ParticleMotionBlurClipCodeHash() { return Gpu::PieceHash::UsesAes() ? 0x0d803ffe274b8fd3ull : 0xdfd220fec73a6789ull; }
+
+// User data register `reg`, then `depth` loads through the 64-bit pointer at the current place plus `offset[i]` bytes.
+struct Path {
+    std::uint8_t reg = 0xff, depth = 0;
+    std::uint32_t offset[3]{};
+    bool operator==(const Path&) const = default;
+};
+enum class SlotKind : std::uint8_t { Texture, Storage, Sampler };
+struct Slot {
+    SlotKind kind;
+    Path path;
+    std::uint64_t samplers = 0;  // texture: bitmask of sampler slots that sample it
+};
+// Bytes [lo, hi) of scalar loads past the base of the V# at `path` (s_buffer_load, range checked like the hardware) or
+// past the 64-bit pointer at `path` (s_load), as the draw table carries them (constant bank instead of memory loads).
+struct Const {
+    Path path;
+    std::uint32_t lo = 0, hi = 0;
+    bool buffer = false;
+};
+// Bytes [lo, hi) of mirror scalar loads (s_load_dword* not folded into `consts`) past the 64-bit pointer at `path`.
+struct PtrRead {
+    Path path;
+    std::uint32_t lo = 0, hi = 0;
+};
+
+struct VertexProbeRecord {
+    float position[4];
+    std::uint32_t taken, index, bad_count, bad_index, registers[64];
+    float bad_position[4];
+};
+
+struct Input {
+    Stage stage = Stage::Pixel;
+    std::span<const std::uint32_t> code, fetch;  // program from its start; VS fetch shader
+    std::uint32_t rsrc1 = 0, rsrc2 = 0;          // SPI_SHADER_PGM_RSRC1/2 (COMPUTE_PGM_RSRC1/2)
+    std::uint32_t ps_input_ena = 0, ps_input_addr = 0, ps_input_cntl[32]{};
+    std::uint32_t col_format = 0;                // SPI_SHADER_COL_FORMAT
+    std::uint8_t mrt_class[8]{};                 // 0 float, 1 uint, 2 sint (CB_COLOR*_INFO number type)
+    // Export swizzle per MRT (CB_COLOR*_INFO COMP_SWAP): output channel i takes component (mrt_map >> 2i) & 3. Follows
+    // mrt_class: both are part of the pixel shader key.
+    std::uint8_t mrt_map[8]{0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4};
+    std::uint32_t threads[3]{1, 1, 1};           // COMPUTE_NUM_THREAD_X/Y/Z
+    std::uint32_t blend_interlock = 0;            // samples in low byte; bit 8 selects MAX
+    std::uint16_t object_motion = 0;             // VelocityPass: VS PC or PS=1; Dead Nation G-buffer: kDeadNationMotionVs/Ps
+    bool probe = false;  // VS diagnostics: the first invocation stores gl_Position and gl_VertexIndex at res[slots..+1]
+    std::uint32_t probe_pc = ~0u;  // registers stored after this instruction instead of at the position export
+    bool boom = false;  // VS counts exploded positions (first index, its loads, gl_Position) at res[slots..+1] (live)
+    bool rect = false;  // VS expands a 3-vertex DI_PT_RECTLIST into a 4-vertex triangle strip: each vertex runs the program for the three corners
+    bool no_storage_read_nofmt = false;  // GPU lacks shaderStorageImageReadWithoutFormat: keep image_load on Texture (OpImageFetch) instead of merging into Storage
+    bool no_float_controls = false;      // GPU lacks shaderSignedZeroInfNanPreserveFloat32
+    bool wave32 = false;                 // GPU maxSubgroupSize <= 32 (no 64-lane ballot/EXEC emulation)
+    // PS drawing into a DLSS SR display target: the position inputs scaled back to the guest's pixels (x | y << 32, the
+    // float bits of guest / display size per axis; 0: none), so the program sees the render size it was written for.
+    std::uint64_t frag_scale = 0;
+};
+
+// Per slot, from the descriptor at draw time (part of the translation key).
+enum class Dim : std::uint8_t { D1, D2, D1Array, D2Array, D3, Cube, D2Ms, D2MsArray };  // 1D views are 2D, height 1
+enum class Class : std::uint8_t { Float, Uint, Sint };
+struct SlotSpec {
+    Dim dim = Dim::D2;
+    Class cls = Class::Float;
+    bool unnormalized = false;  // sampler: FORCE_UNNORMALIZED
+    bool degamma = false;       // sampler: FORCE_DEGAMMA
+    bool srgb = false;          // texture: NUM_FORMAT SRGB (the view already linearizes)
+    bool msaa4 = false;         // 2D multisampled texture with four samples
+    bool stencil = false;       // multisampled stencil aspect read as normalized R8
+    // Format load (buffer_load_format): the V# format, constant in the code instead of decoded per invocation.
+    bool vfmt = false;
+    std::uint8_t dfmt = 0, nfmt = 0;
+    std::uint16_t dst_sel = 0;
+    // 2D texture or storage slot bound to a larger image: the T# is its top-left part, as big as the T#'s extent, which the
+    // program reads from the T# (it may change every frame) against the bound image's size (false: the whole image).
+    bool part = false;
+    // 2D texture slot bound to a DLSS SR display target standing for the T#'s image at another size: unnormalized
+    // coordinates, texel loads and size queries keep the T#'s extent (from the T#), normalized sampling the whole image.
+    bool scaled = false;
+    bool single_mip = false;    // texture: non-MSAA with base_level == 0 && last_level == 0
+    bool point = false;         // sampler: NEAREST mag/min filters (no anisotropy)
+    bool lod0 = false;          // sampler: explicit Lod 0 is identical to implicit on a single-mip texture
+    bool resolved_color = false;  // Dead Nation FXAA input already reconstructed by temporal AA
+    bool coarse_ssao = false;     // Dead Nation SSAO shaded once per 2x2 pixels (in slot 0 of its program and of its filter's)
+};
+// The spec as one word, field by field (the struct has padding): what the translation key hashes.
+inline std::uint64_t Pack(const SlotSpec& s) {
+    return std::uint64_t(s.dim) | std::uint64_t(s.cls) << 4 | std::uint64_t(s.unnormalized) << 8 | std::uint64_t(s.degamma) << 9 | std::uint64_t(s.srgb) << 10 |
+           std::uint64_t(s.vfmt) << 11 | std::uint64_t(s.part) << 12 | std::uint64_t(s.scaled) << 13 | std::uint64_t(s.dfmt) << 16 | std::uint64_t(s.nfmt) << 24 | std::uint64_t(s.dst_sel) << 32 |
+           std::uint64_t(s.msaa4) << 48 | std::uint64_t(s.stencil) << 49 | std::uint64_t(s.single_mip) << 50 | std::uint64_t(s.point) << 51 | std::uint64_t(s.lod0) << 52 |
+           std::uint64_t(s.resolved_color) << 53 | std::uint64_t(s.coarse_ssao) << 54;
+}
+inline SlotSpec Unpack(std::uint64_t w) {  // Pack's inverse
+    SlotSpec s;
+    s.dim = Dim(w & 15), s.cls = Class(w >> 4 & 15), s.unnormalized = w >> 8 & 1, s.degamma = w >> 9 & 1, s.srgb = w >> 10 & 1, s.vfmt = w >> 11 & 1;
+    s.part = w >> 12 & 1, s.scaled = w >> 13 & 1, s.dfmt = std::uint8_t(w >> 16), s.nfmt = std::uint8_t(w >> 24), s.dst_sel = std::uint16_t(w >> 32);
+    s.msaa4 = w >> 48 & 1;
+    s.stencil = w >> 49 & 1;
+    s.single_mip = w >> 50 & 1;
+    s.point = w >> 51 & 1;
+    s.lod0 = w >> 52 & 1;
+    s.resolved_color = w >> 53 & 1;
+    s.coarse_ssao = w >> 54 & 1;
+    return s;
+}
+SlotSpec TextureSpec(const std::uint32_t* t);  // T#
+SlotSpec SamplerSpec(const std::uint32_t* s);  // S#
+SlotSpec BufferSpec(const std::uint32_t* v);   // V#
+
+struct Program;
+struct Analysis {
+    std::vector<Slot> slots;
+    std::vector<Path> buffers;  // V# locations of buffer loads (diagnostics & Track)
+    std::vector<Path> formats;  // V# locations of format loads and stores: their specs follow the slots'
+    std::vector<PtrRead> ptrs;  // mirror s_load_dword* ranges (when i.tex < 0)
+    std::vector<std::uint32_t> untracked;  // PCs of mirror loads whose descriptor/pointer provenance could not be resolved
+    std::uint64_t stored = 0;   // bit k: the program writes the buffer of formats[k] (the GPU needs its memory mapped)
+    // Draw table: the constants' dwords (`const_dwords`, in this order), then the slots' bindless indices.
+    std::vector<Const> consts;
+    std::uint32_t const_dwords = 0;
+    std::uint64_t attrs = 0;  // pixel: bit k = the program reads interpolant k (the other SPI_PS_INPUT_CNTL entries are stale state)
+    int depth_resolve_slot = -1;
+    // Pixel: pairs of (multiply pc << 1 | log operand, exp pc) for specular lobes with texture-derived exponents.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> specular_pows;
+    std::string error;
+    std::shared_ptr<const Program> program;
+};
+Analysis Analyze(const Input& in);
+// The program as SPIR-V, written directly (gcn_spirv.cpp): false with `error` set. `out_mask` (vertex): the exported parameters
+// (bit k: parameter k).
+bool EmitSpirv(const Analysis& a, const Input& in, std::span<const SlotSpec> spec, std::vector<std::uint32_t>& words, std::uint64_t& out_mask,
+              std::string& error, bool full_opt = false);
+
+// GLSL -> SPIR-V for the renderer's auxiliary shaders. The compiler and options are shared read-only by compile threads.
+struct Compiler {
+    shaderc_compiler_t cc = shaderc_compiler_initialize();
+    shaderc_compile_options_t opt = shaderc_compile_options_initialize();
+    Compiler();
+    ~Compiler();
+    std::vector<std::uint32_t> Spirv(const std::string& glsl, shaderc_shader_kind kind, std::string& error,
+                                     const std::vector<std::pair<std::string, std::string>>& macros = {});
+};
+} // namespace Gcn

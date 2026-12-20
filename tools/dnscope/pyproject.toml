@@ -1,0 +1,12 @@
+[project]
+name = "dnscope"
+version = "0.1.0"
+description = "Live instrumentation of the FASTNATION port: decompiled code, symbols, memory, Frida hooks"
+requires-python = ">=3.12"
+dependencies = ["frida>=17", "xxhash"]
+
+[project.scripts]
+dnscope = "dnscope:main"
+
+[tool.setuptools]
+py-modules = ["dnscope", "static", "names", "memory", "frame", "boom", "gpuprof", "shader", "gcn"]

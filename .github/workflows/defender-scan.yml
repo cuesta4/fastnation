@@ -1,0 +1,189 @@
+name: Defender scan
+# Scans Windows ZIPs with Microsoft Defender's cloud protection on, the way a user's PC sees a download: Mark of the Web,
+# default cloud settings, real-time protection on. Fails when anything is flagged; each runner uploads a JSON report.
+on:
+  workflow_call:
+    inputs:
+      artifacts:
+        description: Scan this run's fastnation-Windows-*.zip artifacts (release builds)
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: Release tags to scan (space separated)
+        default: v0.2.7-alpha v0.3.1-alpha
+      run_id:
+        description: windows.yml run whose artifacts to scan (optional)
+        default: ''
+
+jobs:
+  scan:
+    # Server 2025 (x64) and Windows 11 client (Arm64): the cloud may treat client and Server SKUs differently.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAGS: ${{ inputs.tags }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Configure Defender like a home PC
+        shell: pwsh
+        run: |
+          Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples -CloudBlockLevel Default `
+            -CloudExtendedTimeout 50 -DisableRealtimeMonitoring $false -DisableArchiveScanning $false `
+            -DisableBlockAtFirstSeen $false -DisableIOAVProtection $false
+          Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
+          # C:\dl is the download staging area; it stays excluded until hashes are taken, then the copy to C:\scan is
+          # what Defender judges.
+          Add-MpPreference -ExclusionPath C:\dl
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Out-Host
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          Get-MpComputerStatus | Format-List AMRunningMode, AMProductVersion, AntivirusSignatureVersion, RealTimeProtectionEnabled, IoavProtectionEnabled, IsTamperProtected
+          Get-MpPreference | Format-List MAPSReporting, SubmitSamplesConsent, CloudBlockLevel, DisableBlockAtFirstSeen, ExclusionPath
+          # Cloud (!ml) verdicts need a working MAPS connection; fail loudly when the runner cannot reach it.
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ValidateMapsConnection | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "MAPS connection failed ($LASTEXITCODE): cloud verdicts unavailable" }
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: inputs.artifacts
+        with:
+          pattern: fastnation-Windows-*.zip
+          path: C:\dl\release
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Fetch samples
+        shell: pwsh
+        run: |
+          foreach ($tag in $env:TAGS -split '\s+' | Where-Object { $_ }) {
+            gh release download $tag -R $env:GITHUB_REPOSITORY -p 'fastnation-Windows-x86_64*.zip' -D "C:\dl\$tag"
+          }
+          if ($env:RUN_ID) { gh run download $env:RUN_ID -R $env:GITHUB_REPOSITORY -p '*Windows*' -D 'C:\dl\run' }
+          Get-ChildItem C:\dl -Recurse -File | Format-Table FullName, Length
+
+      - name: Scan as downloads
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          $motw = "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`n"
+          $zips = @(Get-ChildItem C:\dl -Recurse -Filter *.zip | Sort-Object FullName)
+          $hashes = @{}; $manifests = @{}; $invalid = @{}
+          foreach ($zip in $zips) {
+            $hashes[$zip.FullName] = (Get-FileHash -LiteralPath $zip.FullName).Hash
+            try {
+              $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+              try {
+                $entries = @($archive.Entries | Where-Object FullName -match '\.(exe|dll|cmd)$' | ForEach-Object {
+                  [pscustomobject]@{ Name = $_.FullName.Replace('\', '/'); Length = $_.Length }
+                })
+              } finally { $archive.Dispose() }
+              if (-not $entries.Count -or ($entries | Group-Object Name | Where-Object Count -gt 1)) {
+                throw 'ZIP has no executables or has duplicate executable paths'
+              }
+              foreach ($entry in $entries) {
+                if ([IO.Path]::IsPathRooted($entry.Name) -or $entry.Name -match '(^|/)\.\.?(/|$)|:') {
+                  throw "Invalid executable path: $($entry.Name)"
+                }
+              }
+              $manifests[$zip.FullName] = $entries
+            } catch { $invalid[$zip.FullName] = $_.Exception.Message }
+          }
+          "$(Get-Date -Format T) hashed $($zips.Count) ZIP(s); removing the C:\dl exclusion"
+          Remove-MpPreference -ExclusionPath C:\dl
+          Start-Sleep 5
+          New-Item -ItemType Directory -Force C:\scan\eicar | Out-Null
+          Set-Content C:\scan\eicar\eicar.com 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' -NoNewline -ErrorAction SilentlyContinue
+          $rows = [Collections.Generic.List[object]]::new()
+          $row = { param($group, $file, $sha, $path, $result) $rows.Add([pscustomobject]@{ Group = $group; File = $file; Sha256 = $sha; Path = $path; Result = $result; Threat = '' }) }
+          foreach ($zip in $zips) {
+            $group = $zip.Directory.Name
+            $dir = "C:\scan\$group\$($zip.BaseName)"
+            $zipPath = Join-Path $dir $zip.Name
+            $extract = Join-Path $dir 'x'
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            "$(Get-Date -Format T) $group/$($zip.Name)"
+            # Written to disk the way a browser does (real-time scan on write), then tagged as an internet download.
+            try {
+              Copy-Item -LiteralPath $zip.FullName -Destination $zipPath -ErrorAction Stop
+              Set-Content -LiteralPath $zipPath -Stream Zone.Identifier $motw -ErrorAction Stop
+            }
+            catch { & $row $group $zip.Name $hashes[$zip.FullName] $zip.FullName 'blocked'; continue }
+            if ($invalid.ContainsKey($zip.FullName)) {
+              Write-Warning $invalid[$zip.FullName]
+              & $row $group "$($zip.Name) > manifest" '' $zipPath 'invalid ZIP'
+            } else {
+              try { Expand-Archive -LiteralPath $zipPath -DestinationPath $extract -Force -ErrorAction Stop }
+              catch {
+                Write-Warning $_.Exception.Message
+                & $row $group "$($zip.Name) > extraction" '' $zipPath 'extraction failed'
+              }
+            }
+            $files = @([pscustomobject]@{ Name = $zip.Name; Path = $zipPath; Length = $zip.Length })
+            foreach ($entry in $manifests[$zip.FullName]) {
+              $name = "$($zip.Name) > $($entry.Name)"
+              $path = Join-Path $extract $entry.Name
+              try {
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'File is missing' }
+                Set-Content -LiteralPath $path -Stream Zone.Identifier $motw -ErrorAction Stop
+                $files += [pscustomobject]@{ Name = $name; Path = $path; Length = $entry.Length }
+              } catch {
+                Write-Warning "$($entry.Name): $($_.Exception.Message)"
+                & $row $group $name '' $path 'extracted file missing or unreadable'
+              }
+            }
+            Start-Sleep 20
+            foreach ($f in $files) {
+              try {
+                if ((Get-Item -LiteralPath $f.Path -ErrorAction Stop).Length -ne $f.Length) { throw 'File size changed' }
+                $sha = (Get-FileHash -LiteralPath $f.Path -ErrorAction Stop).Hash
+                if ($f.Name -eq $zip.Name -and $sha -ne $hashes[$zip.FullName]) { throw 'ZIP hash changed' }
+              } catch {
+                Write-Warning "$($f.Name): $($_.Exception.Message)"
+                & $row $group $f.Name '' $f.Path 'missing, unreadable or changed before scan'
+                continue
+              }
+              "$(Get-Date -Format T)   scanning $($f.Name)"
+              $out = & $mp -Scan -ScanType 3 -File $f.Path -DisableRemediation 2>&1 | Out-String
+              $result = switch ($LASTEXITCODE) { 0 { 'clean' } 2 { 'detected' } default { "scan error $_" } }
+              if ($LASTEXITCODE -ne 0) { $out | Out-Host }
+              & $row $group $f.Name $sha $f.Path $result
+            }
+          }
+          Start-Sleep 20
+          "$(Get-Date -Format T) collecting detections"
+          foreach ($r in $rows) { if ($r.Result -eq 'clean' -and -not (Test-Path -LiteralPath $r.Path -PathType Leaf)) { $r.Result = 'removed' } }
+          $names = @{}; Get-MpThreat | ForEach-Object { $names[$_.ThreatID] = $_.ThreatName }
+          $detections = @(Get-MpThreatDetection)
+          foreach ($r in $rows | Where-Object Result -ne 'clean') {
+            $hit = $detections | Where-Object { $_.Resources -like "*$($r.Path)*" } | Select-Object -First 1
+            if ($hit) { $r.Threat = $names[$hit.ThreatID] }
+          }
+          $rows | Format-Table Group, File, Result, Threat, Sha256 -AutoSize | Out-String -Width 400
+          Get-MpThreatDetection | Format-List InitialDetectionTime, ThreatID, Resources, ActionSuccess, DetectionSourceTypeID
+          Get-MpThreat | Format-List ThreatName, ThreatID, SeverityID
+          [pscustomobject]@{
+            Runner = '${{ matrix.os }}'
+            Os = (Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''
+            Signatures = (Get-MpComputerStatus).AntivirusSignatureVersion
+            Rows = @($rows | Select-Object Group, File, Sha256, Result, Threat)
+          } | ConvertTo-Json -Depth 4 | Set-Content defender-${{ matrix.os }}.json
+          if (Test-Path C:\scan\eicar\eicar.com) { throw 'Defender did not catch EICAR: real-time protection is not working' }
+          if (-not $rows.Count) { throw 'Nothing was scanned' }
+          $bad = @($rows | Where-Object Result -ne 'clean')
+          if ($bad.Count) { throw "Defender flagged files or could not finish $($bad.Count) scan(s)" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: defender-${{ matrix.os }}
+          path: defender-${{ matrix.os }}.json
+          if-no-files-found: ignore
+          retention-days: 30

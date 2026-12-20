@@ -1,0 +1,3 @@
+/build-fast.sh text eol=lf
+/tools/appimage/package.sh text eol=lf
+/src/main/fastnation_debug.cmd text eol=crlf

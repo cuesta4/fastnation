@@ -1,0 +1,502 @@
+name: Windows and Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      ivy_bridge:
+        description: Build for Ivy Bridge CPUs such as the Core i5-3470
+        type: boolean
+        default: false
+      all_variants:
+        description: Build both standard and AVX1 variants (useful to warm all caches on master)
+        type: boolean
+        default: false
+      no_updater:
+        description: Build without the autoupdater (requires FASTNATION_ENABLE_NO_UPDATER=true)
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  ENABLE_NO_UPDATER: ${{ vars.FASTNATION_ENABLE_NO_UPDATER == 'true' && 'true' || 'false' }}
+  VCPKG_REF: 3d22b64585ca026e881728fd87e541c23a611a43
+
+concurrency:
+  group: build-${{ github.ref }}${{ github.ref_type != 'tag' && inputs.all_variants && '-all' || github.ref_type != 'tag' && inputs.ivy_bridge && '-ivybridge' || '' }}${{ github.ref_type != 'tag' && inputs.no_updater && '-no-updater' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  windows-deps:
+    name: Windows vcpkg cache
+    if: startsWith(github.ref, 'refs/tags/v') || !inputs.no_updater || vars.FASTNATION_ENABLE_NO_UPDATER == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\build-fast\Windows\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-fast\Windows\.cache\vcpkg-binaries
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/vcpkg
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: build-fast/Windows/.cache/vcpkg-binaries
+          key: windows2025-vcpkg-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-fastnation-static.cmake') }}
+          lookup-only: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_REF }}
+          path: build-fast/Windows/vcpkg
+          persist-credentials: false
+      - name: Build shaderc and Vulkan packages (on cache miss)
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:VCPKG_DEFAULT_BINARY_CACHE -Force | Out-Null
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          & "$env:VCPKG_ROOT\vcpkg.exe" install shaderc:x64-fastnation-static vulkan-headers:x64-fastnation-static vulkan-loader:x64-fastnation-static --overlay-triplets="$env:GITHUB_WORKSPACE\tools\vcpkg"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows dependency installation failed' }
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-fast/Windows/.cache/vcpkg-binaries
+          key: windows2025-vcpkg-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-fastnation-static.cmake') }}
+
+  windows:
+    name: Windows x86_64 (${{ matrix.variant }})${{ matrix.no_updater && ' without updater' || '' }}
+    needs: [windows-deps]
+    if: startsWith(github.ref, 'refs/tags/v') || !inputs.no_updater || vars.FASTNATION_ENABLE_NO_UPDATER == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || inputs.all_variants) && '["standard","ivybridge"]' || inputs.ivy_bridge && '["ivybridge"]' || '["standard"]') }}
+        no_updater: ${{ fromJSON(vars.FASTNATION_ENABLE_NO_UPDATER == 'true' && (startsWith(github.ref, 'refs/tags/v') && '[false,true]' || inputs.no_updater && '[true]') || '[false]') }}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      PACKAGE_SUFFIX: ${{ matrix.no_updater && '-NoUpdater' || '' }}
+      CACHE_SUFFIX: ${{ matrix.variant == 'ivybridge' && '-ivybridge' || '' }}${{ matrix.no_updater && '-no-updater' || '' }}
+      VCPKG_ROOT: ${{ github.workspace }}\build-fast\Windows\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-fast\Windows\.cache\vcpkg-binaries
+      SCCACHE_DIR: ${{ github.workspace }}\build-fast\Windows\.cache\sccache
+      SCCACHE_CACHE_SIZE: 2G
+      VULKAN_SDK: ${{ github.workspace }}\build-fast\Windows\vcpkg\installed\x64-fastnation-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install LLVM 22.1.8, sccache and NASM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $tools = Join-Path $env:RUNNER_TEMP 'fastnation-tools'
+          New-Item -ItemType Directory -Path "$tools\llvm", "$tools\sccache" -Force | Out-Null
+          $downloads = @(
+            @('llvm', 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang%2Bllvm-22.1.8-x86_64-pc-windows-msvc.tar.xz', 'd96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234'),
+            @('sccache', 'https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-pc-windows-msvc.tar.gz', '130e4f8eb672e76590e9993c2ab890c4763b88238577bb11d8062158c7698353')
+          )
+          foreach ($download in $downloads) {
+            $archive = Join-Path $tools "$($download[0]).tar"
+            Invoke-WebRequest $download[1] -OutFile $archive
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $download[2]) {
+              throw "Checksum mismatch: $($download[0])"
+            }
+            tar -xf $archive -C "$tools\$($download[0])" --strip-components 1
+            if ($LASTEXITCODE -ne 0) { throw "Extraction failed: $($download[0])" }
+          }
+          "LLVM_ROOT=$tools\llvm" >> $env:GITHUB_ENV
+          "$tools\llvm\bin" >> $env:GITHUB_PATH
+          "$tools\sccache" >> $env:GITHUB_PATH
+          choco install nasm --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_REF }}
+          path: build-fast/Windows/vcpkg
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: build-fast/Windows/.cache/vcpkg-binaries
+          key: windows2025-vcpkg-${{ env.VCPKG_REF }}-${{ hashFiles('tools/vcpkg/x64-fastnation-static.cmake') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sccache-cache
+        with:
+          path: build-fast/Windows/.cache/sccache
+          key: windows2025-clang22-o3-sccache${{ env.CACHE_SUFFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-${{ github.sha }}
+          restore-keys: |
+            windows2025-clang22-o3-sccache${{ env.CACHE_SUFFIX }}-${{ hashFiles('CMakeLists.txt', 'build-fast.ps1') }}-
+            windows2025-clang22-o3-sccache${{ env.CACHE_SUFFIX }}-
+      - name: Restore shaderc and Vulkan packages (build on cache miss)
+        id: dependencies
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:VCPKG_DEFAULT_BINARY_CACHE -Force | Out-Null
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          & "$env:VCPKG_ROOT\vcpkg.exe" install shaderc:x64-fastnation-static vulkan-headers:x64-fastnation-static vulkan-loader:x64-fastnation-static --overlay-triplets="$env:GITHUB_WORKSPACE\tools\vcpkg"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows dependency installation failed' }
+      - name: Build Windows Release with O3 and full LTO
+        id: build
+        shell: pwsh
+        run: |
+          $cmake = Get-Content -LiteralPath CMakeLists.txt -Raw
+          if (-not $cmake.Contains('-flto=thin')) { throw 'Expected the local ThinLTO configuration' }
+          $ciProject = @(
+            'project(fastnation_recomp LANGUAGES C CXX)',
+            'set(CMAKE_C_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG /clang:-O3")',
+            'set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG /clang:-O3")'
+          ) -join "`n"
+          $cmake = $cmake.Replace('project(fastnation_recomp LANGUAGES C CXX)', $ciProject)
+          $cmake = $cmake.Replace('-flto=thin', '-flto=full').Replace('add_link_options(', 'add_link_options(/opt:lldlto=3 ')
+          Set-Content -LiteralPath CMakeLists.txt -Value $cmake
+          $ivyBridge = $env:VARIANT -eq 'ivybridge'
+          $noUpdater = $env:PACKAGE_SUFFIX -eq '-NoUpdater'
+          $releaseArgs = @{}
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $releaseArgs.ReleaseTag = $env:GITHUB_REF_NAME }
+          ./build-fast.ps1 @releaseArgs -Release -NoDeploy -IvyBridge:$ivyBridge -NoUpdater:$noUpdater
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $buildDir = if ($ivyBridge) { 'build-fast/Release-ivybridge' } else { 'build-fast/Release' }
+          if ($noUpdater) { $buildDir += '-no-updater' }
+          $commands = Get-Content -LiteralPath "$buildDir/compile_commands.json" -Raw
+          $buildRules = Get-Content -LiteralPath "$buildDir/build.ninja" -Raw
+          if ($commands.Contains('-flto=thin') -or -not $commands.Contains('-flto=full') -or
+              -not $commands.Contains('/clang:-O3') -or
+              -not $buildRules.Contains('/opt:lldlto=3')) {
+            throw 'Expected O3 and full LTO with optimization level 3 in CI'
+          }
+          $cpu = if ($ivyBridge) { 'ivybridge' } else { 'x86-64-v3' }
+          foreach ($entry in ($commands | ConvertFrom-Json)) {
+            if ($entry.file -match '\.(c|cpp)$' -and $entry.command -notlike "* /clang:-march=$cpu *") {
+              throw "Expected CPU target $cpu for $($entry.file)"
+            }
+          }
+          sccache --show-stats
+      - name: Package Windows executables with the upscaler DLLs, the licenses, the third-party notices
+        id: package
+        shell: pwsh
+        env:
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          # Each component built into the executables, with the license file that carries its copyright notice.
+          $share = "$env:VULKAN_SDK/share"
+          $components = @(
+            @('FFmpeg (LGPL-2.1-or-later.txt)', 'src/externals/ffmpeg/LICENSE.md'),
+            @('SDL3', 'src/externals/sdl3/LICENSE.txt'),
+            @('HIDAPI (in SDL3)', 'src/externals/sdl3/src/hidapi/LICENSE-orig.txt'),
+            @('Dear ImGui', 'src/externals/imgui/LICENSE.txt'),
+            @('stb', 'src/externals/stb/LICENSE'),
+            @('AMD FidelityFX Super Resolution 1', 'src/present/fsr/LICENSE.txt'),
+            @('AMD FSR SDK headers', 'src/externals/fidelityfx/LICENSE.txt'),
+            @('shaderc', "$share/shaderc/copyright"),
+            @('glslang', "$share/glslang/copyright"),
+            @('SPIRV-Tools', "$share/spirv-tools/copyright"),
+            @('SPIRV-Headers', "$share/spirv-headers/copyright"),
+            @('Vulkan-Loader', "$share/vulkan-loader/copyright"),
+            @('Zydis', 'src/externals/zydis/LICENSE'),
+            @('Zycore (in Zydis)', 'src/externals/zydis/dependencies/zycore/LICENSE'),
+            @('Xbyak', 'src/externals/xbyak/COPYRIGHT'),
+            @('xxHash', 'src/externals/xxhash/LICENSE'),
+            @('Zstandard', 'src/externals/zstd/LICENSE'),
+            @('fmt', 'src/externals/fmt/LICENSE'),
+            @('magic_enum', 'src/externals/magic_enum/LICENSE'),
+            @('LibAtrac9', 'src/externals/LibAtrac9/LICENSE'),
+            @('Cinzel typeface', 'src/ui/fonts/OFL.txt'),
+            @('Noto Sans CJK interface font', 'licenses/OFL-Noto-CJK.txt')
+          )
+          $rule = '=' * 80
+          $notices = @("fastnation is licensed under the GNU General Public License v2.0 or later (GPL-2.0-or-later.txt) and builds on code from the shadPS4 project. Its source code is at $env:SOURCE_URL.", '',
+                       'The executables also contain the third-party components below. The full texts of the licenses they name are in this folder.')
+          foreach ($c in $components) { $notices += '', $rule, $c[0], $rule, '', (Get-Content -LiteralPath $c[1] -Raw).Trim("`r`n".ToCharArray()) }
+          $notices += '', $rule, 'Upscaler libraries in _fastnation_/dlls', $rule, '',
+            'fastnation.exe loads these signed, unmodified binaries at run time when DLSS or FSR is selected. They are not part of fastnation and the GPL does not cover them; their own licenses are in this folder.', '',
+            'NVIDIA DLSS Super Resolution 310.9.16 (nvngx_dlss.dll), from https://github.com/NVIDIA/DLSS: NVIDIA RTX SDKs license (NVIDIA-DLSS-SDK.txt).',
+            'AMD FSR SDK 2.4.0 upscaler 4.1.2 (amd_fidelityfx_upscaler_vk.dll), from https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK: AMD FSR SDK binary license (AMD-FSR-SDK-binaries.txt).'
+          $package = 'build/package'
+          New-Item -ItemType Directory -Path "$package/licenses", "$package/_fastnation_/dlls" -Force | Out-Null
+          Copy-Item licenses/* "$package/licenses"
+          Copy-Item LICENSE "$package"
+          # The upscaler DLLs and their licenses, pinned to SDK release tags.
+          $nvidia = 'https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16'
+          $amd = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX'
+          $downloads = @(
+            @("$nvidia/lib/Windows_x86_64/rel/nvngx_dlss.dll", '_fastnation_/dlls/nvngx_dlss.dll', 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'),
+            @("$nvidia/LICENSE.txt", 'licenses/NVIDIA-DLSS-SDK.txt', 'd4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0'),
+            @("$amd/signedbin/amd_fidelityfx_upscaler_vk.dll", '_fastnation_/dlls/amd_fidelityfx_upscaler_vk.dll', '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7'),
+            @("$amd/docs/license.md", 'licenses/AMD-FSR-SDK-binaries.txt', '32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb')
+          )
+          foreach ($download in $downloads) {
+            $file = "$package/$($download[1])"
+            Invoke-WebRequest $download[0] -OutFile $file -MaximumRetryCount 3
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $download[2]) { throw "Checksum mismatch: $($download[1])" }
+          }
+          Set-Content -LiteralPath "$package/licenses/THIRD-PARTY-NOTICES.txt" -Value $notices -Encoding utf8
+          $binaries = if ($env:VARIANT -eq 'ivybridge') { 'build/ivybridge' } else { 'build' }
+          $suffix = if ($env:VARIANT -eq 'ivybridge') { '-AVX1' } else { '' }
+          if ($env:PACKAGE_SUFFIX -eq '-NoUpdater') { $binaries += '/no-updater' }
+          Copy-Item "$binaries/fastnation.exe", src/main/fastnation_debug.cmd $package -Force
+          $zip = "build/fastnation-Windows-x86_64$suffix$env:PACKAGE_SUFFIX.zip"
+          Compress-Archive -Path "$package/*" -DestinationPath $zip -CompressionLevel Optimal
+          ./tools/release/check-windows-zip.ps1 -Zip $zip
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+      - name: Upload Windows ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save compiler cache
+        if: always() && steps.build.outcome == 'success' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-fast/Windows/.cache/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+
+  linux:
+    name: Linux x86_64 (${{ matrix.variant }})
+    if: startsWith(github.ref, 'refs/tags/v') || !inputs.no_updater || vars.FASTNATION_ENABLE_NO_UPDATER == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || inputs.all_variants) && '["standard","ivybridge"]' || inputs.ivy_bridge && '["ivybridge"]' || '["standard"]') }}
+    env:
+      CC: clang-18
+      CXX: clang++-18
+      VARIANT: ${{ matrix.variant }}
+      NO_UPDATER: ${{ inputs.no_updater && 'true' || 'false' }}
+      SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld g++-14 cmake ninja-build pkg-config nasm \
+            glslc libshaderc-dev glslang-dev glslang-tools spirv-tools libvulkan-dev libunwind-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev libegl-dev wayland-protocols desktop-file-utils zip golang-go
+          headers="$RUNNER_TEMP/vulkan-headers"
+          mkdir -p "$headers"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.328.tar.gz |
+            tar -xz --strip-components=1 -C "$headers"
+          printf 'VULKAN_SDK=%s\n' "$headers" >> "$GITHUB_ENV"
+      - name: Build Linux Release
+        run: |
+          args=(--release)
+          if [[ "$VARIANT" == ivybridge ]]; then args+=(--ivy-bridge); fi
+          bash ./build-fast.sh "${args[@]}"
+      - name: Install AppImage tools
+        run: |
+          tools="$RUNNER_TEMP/appimage-tools"
+          mkdir -p "$tools"
+          download() {
+            local name=$1 url=$2 hash=$3
+            curl --fail --silent --show-error --location --retry 3 "$url" --output "$tools/$name"
+            printf '%s  %s\n' "$hash" "$tools/$name" | sha256sum -c -
+            chmod +x "$tools/$name"
+          }
+          download linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage \
+            c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          download appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+            ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Package Linux AppImages and licenses
+        id: package
+        run: |
+          build=build-fast/Linux/Release
+          zip=build/fastnation-Linux-x86_64
+          if [[ "$VARIANT" == ivybridge ]]; then build+=-ivybridge; zip+=-AVX1; fi
+          sdl_config="$build/src/externals/sdl3/include-config-release/build_config/SDL_build_config.h"
+          for driver in WAYLAND X11; do
+            grep -Fxq "#define SDL_VIDEO_DRIVER_$driver 1" "$sdl_config" || {
+              echo "::error::SDL was built without the $driver video driver"
+              exit 1
+            }
+          done
+          mkdir -p build
+          tag=
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag=$GITHUB_REF_NAME; fi
+          if [[ -n "$tag" || "$NO_UPDATER" != true ]]; then
+            bash ./tools/appimage/package.sh "$build/bin" "$zip.zip" "$SOURCE_URL" "$tag"
+            printf 'file=%s.zip\n' "$zip" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$ENABLE_NO_UPDATER" == true && ( -n "$tag" || "$NO_UPDATER" == true ) ]]; then
+            # Omitting the tag keeps linuxdeploy's original AppRun.
+            bash ./tools/appimage/package.sh "$build/bin" "$zip-NoUpdater.zip" "$SOURCE_URL"
+            printf 'no_updater=%s-NoUpdater.zip\n' "$zip" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.package.outputs.file != ''
+        with:
+          path: ${{ steps.package.outputs.file }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.package.outputs.no_updater != ''
+        with:
+          path: ${{ steps.package.outputs.no_updater }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Upload release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: fastnation-*.zip
+          path: build
+          merge-multiple: true
+          skip-decompress: true
+      - name: Upload release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $zips = foreach ($platform in 'Windows', 'Linux') {
+            foreach ($cpu in '', '-AVX1') {
+              "build/fastnation-$platform-x86_64$cpu.zip"
+              if ($env:ENABLE_NO_UPDATER -eq 'true') { "build/fastnation-$platform-x86_64$cpu-NoUpdater.zip" }
+            }
+          }
+          foreach ($zip in $zips) {
+            if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "Missing release ZIP: $zip" }
+          }
+          $release = gh release view $env:RELEASE_TAG --json isDraft,assets 2>$null | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) {
+            $notes = 'Windows and Linux x86_64 builds. Extract the ZIP next to eboot.bin.'
+            if ($env:ENABLE_NO_UPDATER -eq 'true') { $notes += ' Choose a NoUpdater ZIP for manual updates.' }
+            gh release create $env:RELEASE_TAG --verify-tag --draft --title "fastnation $env:RELEASE_TAG" --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+            $release = [pscustomobject]@{ isDraft = $true; assets = @() }
+          }
+          if ($release.isDraft) {
+            gh release upload $env:RELEASE_TAG @zips --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Release ZIP upload failed' }
+          } else {
+            $missing = @($zips | Where-Object { $release.assets.name -notcontains [IO.Path]::GetFileName($_) })
+            if ($missing.Count) {
+              gh release upload $env:RELEASE_TAG @missing
+              if ($LASTEXITCODE -ne 0) { throw 'Release ZIP upload failed' }
+            }
+          }
+
+  defender:
+    name: Defender scan
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/defender-scan.yml
+    with:
+      artifacts: true
+
+  release:
+    name: Publish GitHub Release
+    # Runs even when Defender flags something, to put the results in the draft; it publishes only when the scan is clean.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success' }}
+    needs: [publish, defender]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          pattern: defender-*
+          path: defender
+          merge-multiple: true
+      - name: Add the Defender results and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SCAN_CLEAN: ${{ needs.defender.result == 'success' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $release = gh release view $env:RELEASE_TAG --json isDraft,body | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Release lookup failed' }
+          if (-not $release.isDraft) { 'Release is already published'; exit 0 }
+          $reports = @(Get-ChildItem defender -Filter *.json -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { Get-Content $_ -Raw | ConvertFrom-Json })
+          $section = @('### Microsoft Defender scan', '')
+          if ($reports.Count) {
+            $section += "Scanned on $(Get-Date -AsUTC -Format yyyy-MM-dd) with Microsoft Defender, cloud protection on, files marked as downloaded from the internet. SHA-256 lets you check that your download is the official file. [Full log]($env:RUN_URL)", ''
+            $section += '| File | SHA-256 | ' + (($reports | ForEach-Object { "$($_.Os) (definitions $($_.Signatures))" }) -join ' | ') + ' |'
+            $section += '|---|---|' + ('---|' * $reports.Count)
+            foreach ($file in $reports.Rows.File | Select-Object -Unique) {
+              $sha = ($reports.Rows | Where-Object { $_.File -eq $file -and $_.Sha256 } | Select-Object -First 1).Sha256
+              $cells = foreach ($report in $reports) {
+                $r = $report.Rows | Where-Object File -eq $file | Select-Object -First 1
+                if (-not $r) { 'not scanned' } elseif ($r.Result -eq 'clean') { 'clean' } else { "**$($r.Result)** $($r.Threat)".Trim() }
+              }
+              $section += "| ``$file`` | ``$sha`` | $($cells -join ' | ') |"
+            }
+          } else {
+            $section += "The scan did not finish. [Full log]($env:RUN_URL)"
+          }
+          $marker = '<!-- defender-scan -->'
+          $body = ($release.body -split [regex]::Escape($marker))[0].TrimEnd()
+          (@($body, '', $marker) + $section) -join "`n" | Set-Content notes.md
+          gh release edit $env:RELEASE_TAG --notes-file notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'Release notes update failed' }
+          if ($env:SCAN_CLEAN -ne 'true') { throw "Defender flagged the release or the scan failed; the draft stays unpublished with its ZIPs. $env:RUN_URL" }
+          'Publishing in 2 minutes (time to submit the ZIPs to Microsoft from the draft release)'
+          Start-Sleep 120
+          $assets = (gh release view $env:RELEASE_TAG --json assets | ConvertFrom-Json).assets
+          if ($LASTEXITCODE -ne 0) { throw 'Release asset lookup failed' }
+          $windowsZips = @($assets | Where-Object name -like 'fastnation-Windows-*.zip')
+          foreach ($suffix in '', '-AVX1') {
+            $required = "fastnation-Windows-x86_64$suffix.zip"
+            if ($windowsZips.name -notcontains $required) { throw "Missing release asset: $required" }
+            if ($env:ENABLE_NO_UPDATER -eq 'true') {
+              $required = "fastnation-Windows-x86_64$suffix-NoUpdater.zip"
+              if ($windowsZips.name -notcontains $required) { throw "Missing release asset: $required" }
+            }
+          }
+          foreach ($runner in 'windows-2025', 'windows-11-arm') {
+            $report = @($reports | Where-Object Runner -eq $runner)
+            if ($report.Count -ne 1) { throw "Missing or duplicate Defender report: $runner" }
+            foreach ($zip in $windowsZips) {
+              $scan = @($report.Rows | Where-Object { $_.Group -eq 'release' -and $_.File -eq $zip.name })
+              if ($scan.Count -ne 1 -or $scan[0].Result -ne 'clean' -or !$scan[0].Sha256 -or
+                  $zip.digest -ne "sha256:$($scan[0].Sha256)") { throw "No matching clean Defender scan for $($zip.name) on $runner" }
+            }
+          }
+          gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
