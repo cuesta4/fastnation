@@ -2,7 +2,7 @@
 
 <p align="center"><img src="assets/screenshots/title-screen.jpg" alt="Dead Nation: Apocalypse Edition title screen"></p>
 
-Fast Nation lets you play Dead Nation on Windows and Linux PCs. Its developer also made the original Dead Nation build for shadPS4 and the God of War 3 build [GoW3 rehooked](https://github.com/cuesta4/GOW3rehooked), in alpha.
+Fast Nation lets you play Dead Nation on Windows and Linux PCs. From the same developer that made the original Dead Nation and God of War 3 builds for the PlayStation 4 emulator shadPS4, and the separate [GoW3 rehooked](https://github.com/cuesta4/GOW3rehooked) project.
 
 No game code or assets are included. You need your own copy of the game.
 
