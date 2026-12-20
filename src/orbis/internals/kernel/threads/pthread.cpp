@@ -19,6 +19,7 @@
 #include "orbis/internals/libs.h"
 #include "orbis/core/memory.h"
 #include "main/cpu.h"
+#include <atomic>
 
 #if defined(ARCH_X86_64) || defined(__arm64__) || defined(__aarch64__)
 extern "C" void* PS4_SYSV_ABI _runOnAnotherStack(void* arg, void* func, void* stackb,
@@ -258,9 +259,11 @@ static void* RunThread(void* arg) {
     auto* curthread = static_cast<Pthread*>(arg);
     g_curthread = curthread;
     Common::SetCurrentThreadName(curthread->name.c_str());
-    // The game's job pool (FUN_011a5ad0): WorkerThread0..4.
-    if (const auto& name = curthread->name; name.size() == 13 && name.starts_with("WorkerThread") && unsigned(name[12] - '0') < 5)
-        Fastnation::Cpu::Place(Fastnation::Cpu::Role::Worker, name[12] - '0');
+    // Dead Nation gives all five workers the same name.
+    if (curthread->name == "Task_Bagger_Impl::Worker thread") {
+        static std::atomic<unsigned> next_worker{0};
+        Fastnation::Cpu::Place(Fastnation::Cpu::Role::Worker, next_worker.fetch_add(1, std::memory_order_relaxed) % 5);
+    }
     Core::InitializeTLS();
 
     curthread->native_thr->Initialize();
@@ -1104,9 +1107,7 @@ int Pthread::SetAffinity(const Cpuset* cpuset) {
     if (native_thr->GetHandle() == 0) {
         return POSIX_ESRCH;
     }
-    // Kept in the attributes only. The mask counts the console's cores: 0x30 (Game:Main, WorkerThread0) is cores 4-5 and
-    // 0x0f (the other workers, I/O) cores 0-3, while a host numbers logical processors, two to a core with SMT, where the
-    // same masks would put the game's six threads on three cores. Cpu::Place seats those threads instead.
+    // Guest masks count console cores. Cpu::Place maps roles to host logical processors instead.
     return 0;
 }
 

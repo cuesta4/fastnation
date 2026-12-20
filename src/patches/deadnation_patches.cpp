@@ -279,6 +279,33 @@ void AddFrameStart(std::vector<MemoryPatch>& patches, bool us) {
     patches.push_back(std::move(jump));
 }
 
+// Both loops use VMASKMOVDQU with a 12-byte mask, then immediately reload the three floats
+// from the stack. Keep the vertex in registers and write the two bounds straight to the result.
+void AddFloat3Stores(std::vector<MemoryPatch>& patches, bool us) {
+    using namespace Xbyak::util;
+    const u32 shift = us ? 0 : 0x230;
+    MemoryPatch vertex{0xd18360 + shift, {0xc5, 0xf9, 0xf7, 0xca, 0x4b, 0x8d, 0x04, 0xb6,
+                                        0x48, 0x8b, 0x4d, 0xc0, 0x8b, 0x55, 0xc8}, std::vector<u8>(15)};
+    Xbyak::CodeGenerator v(vertex.replacement.size(), vertex.replacement.data());
+    v.vmovq(rcx, xmm1);
+    v.vextractps(edx, xmm1, 2);
+    v.lea(rax, ptr[r14 + r14 * 4]);
+    patches.push_back(std::move(vertex));
+
+    MemoryPatch bounds{0xc82894 + shift, {
+        0xc5, 0xf9, 0xf7, 0xd3, 0xc5, 0xf0, 0x58, 0xc0, 0x48, 0x89, 0xcf, 0xc5, 0xf9, 0xf7, 0xc3,
+        0x8b, 0x4d, 0xf0, 0x89, 0x48, 0x08, 0x48, 0x8b, 0x4d, 0xe8, 0x48, 0x89, 0x08, 0x8b, 0x4d,
+        0xe0, 0x89, 0x48, 0x14, 0x48, 0x8b, 0x4d, 0xd8, 0x48, 0x89, 0x48, 0x0c}, std::vector<u8>(42)};
+    Xbyak::CodeGenerator b(bounds.replacement.size(), bounds.replacement.data());
+    b.vaddps(xmm0, xmm1, xmm0);
+    b.vextractps(ptr[rax + 8], xmm2, 2);
+    b.vmovq(ptr[rax], xmm2);
+    b.vextractps(ptr[rax + 20], xmm0, 2);
+    b.vmovq(ptr[rax + 12], xmm0);
+    b.nop(bounds.replacement.size() - b.getSize());
+    patches.push_back(std::move(bounds));
+}
+
 // CUSA00236 - Framerate 60 FPS
 const std::vector<MemoryPatch> k00236Framerate60{
     {0x44ff61, {0x2c, 0x01, 0x00, 0x00}, {0x58, 0x02, 0x00, 0x00}},
@@ -679,6 +706,7 @@ void ApplyDeadNationPatches(Core::Module& eboot, const Config& config, EbootVers
     if (width != 1920 || height != 1080) AddRenderSize(patches, is00236, width, height);
     if (UsesTemporalAA(config)) AddRenderCamera(patches, eboot, is00236, config);
     AddFrameStart(patches, is00236);
+    AddFloat3Stores(patches, is00236);
     AddVertexQueueFlush(patches, is00236);
     // Vulkan keeps mesh query results in its own conditional rendering buffer. The asynchronous
     // DMA clear can hit a freed query block. Reserve and emit only the two EVENT_WRITEs on both paths.
